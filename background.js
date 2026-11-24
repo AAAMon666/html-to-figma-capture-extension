@@ -305,8 +305,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         throw new Error("No active tab to capture");
       }
       const result = await runCapture(tab.id);
-      if (!result) {
-        throw new Error("Capture returned empty result");
+      if (!result || result.success === false) {
+        throw new Error(result?.error || "Capture returned empty result");
       }
       await saveResult(result);
       sendResponse({ ok: true });
