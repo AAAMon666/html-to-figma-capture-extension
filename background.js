@@ -9,46 +9,36 @@ const FIGMA_CAPTURE_DEFAULT_CONCURRENCY = 8;
 const FIGMA_CAPTURE_PROXY_SESSION_KEY = "figmaCaptureProxyAssetCacheV1";
 const FIGMA_CAPTURE_PROXY_DIAG_KEY = "figmaCaptureProxyDiagnosticsV1";
 const FIGMA_CAPTURE_PROXY_MAX_DIAG = 500;
+const FIGMA_CAPTURE_PROXY_CACHE_LIMIT = 6 * 1024 * 1024;
+const FIGMA_CAPTURE_PROXY_CACHE_WRITE_DELAY_MS = 200;
 const FIGMA_CAPTURE_FETCH_TIMEOUT_MS = 8000;
 
 const figmaProxyQueue = [];
 const figmaProxyInFlight = new Map();
-const figmaProxyMemCache = new Map();
+const figmaProxyCache = new Map();
+let figmaProxyCacheBytes = 0;
+let figmaProxyCacheDirty = false;
+let figmaProxyCacheWritePending = false;
 let figmaProxyActive = 0;
 let figmaProxyMaxConcurrency = FIGMA_CAPTURE_DEFAULT_CONCURRENCY;
-let figmaProxySessionLoaded = false;
-let figmaProxySessionCache = {};
+let figmaProxySessionLoad;
 let figmaProxyDiagnostics = [];
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function injectScriptFile(tabId, file, frameIds) {
+function injectScriptFile(tabId, file, frameIds) {
   const target = { tabId };
   if (frameIds) {
     target.frameIds = frameIds;
   }
 
-  await chrome.scripting.executeScript({
+  return chrome.scripting.executeScript({
     target,
     world: WORLD,
     files: [file],
   });
-}
-
-async function runCapture(tabId) {
-  const frameId = await findPrototypeFrameId(tabId);
-  const frameIds = frameId == null ? undefined : [frameId];
-
-  await injectScriptFile(tabId, CAPTURE_FILE, frameIds);
-  await sleep(300);
-  const [{ result }] = await chrome.scripting.executeScript({
-    target: frameIds ? { tabId, frameIds } : { tabId },
-    world: WORLD,
-    files: [RUNNER_FILE],
-  });
-  return result;
 }
 
 async function findPrototypeFrameId(tabId) {
@@ -65,28 +55,30 @@ async function findPrototypeFrameId(tabId) {
   return candidate?.frameId ?? null;
 }
 
-function saveResult(result) {
-  const text = JSON.stringify(result, null, 2);
-  const url = `data:application/json;charset=utf-8;base64,${toBase64(
-    new TextEncoder().encode(text).buffer
-  )}`;
-  const filename = `figma-capture-${Date.now()}.json`;
-  return new Promise((resolve, reject) => {
-    chrome.downloads.download({ url, filename, saveAs: true }, (downloadId) => {
-      const error = chrome.runtime.lastError;
-      if (error) {
-        reject(new Error(error.message));
-        return;
-      }
-      resolve(downloadId);
-    });
-  });
-}
-
 function isTransientCaptureError(error) {
   return /Frame with ID \d+ was removed|message channel closed|No tab with id|The tab was closed|Extension context invalidated/i.test(
     String(error)
   );
+}
+
+function captureErrorMessage(stage, error, url = "") {
+  const detail = String(error);
+  if (isTransientCaptureError(error)) {
+    return "采集已中断。请回到目标页面后重试。";
+  }
+  if (stage === "tab") {
+    return "找不到当前页面。请打开要采集的页面后重试。";
+  }
+  if (stage === "inject") {
+    if ((url.startsWith("file:") || /file:\/\//i.test(detail)) && /access|permission/i.test(detail)) {
+      return "无法访问本地文件。请在扩展详情中开启「允许访问文件网址」。";
+    }
+    return "无法加载采集脚本。请在目标网页刷新后重试，并检查扩展的网站访问权限。";
+  }
+  if (/clipboard|document is not focused/i.test(detail)) {
+    return "写入剪贴板失败。请检查扩展的剪贴板权限，保持目标页面在前台后重试。";
+  }
+  return "采集页面失败。请等页面加载完成后重试。";
 }
 
 function normalizeConcurrency(value) {
@@ -145,35 +137,69 @@ function pushDiag(entry) {
   }
 }
 
-async function loadProxySession() {
-  if (figmaProxySessionLoaded) return;
-  figmaProxySessionLoaded = true;
-  if (!chrome?.storage?.session) return;
+function cacheProxyAsset(url, payload, fromSession = false) {
+  // Base64 is ASCII. Allow for the other strings and each cache entry's overhead.
+  const bytes = payload.base64.length + 2 * (url.length + payload.contentType.length) + 256;
+  if (bytes > FIGMA_CAPTURE_PROXY_CACHE_LIMIT) return false;
+
+  while (figmaProxyCacheBytes + bytes > FIGMA_CAPTURE_PROXY_CACHE_LIMIT) {
+    const [oldestUrl, oldestAsset] = figmaProxyCache.entries().next().value;
+    figmaProxyCache.delete(oldestUrl);
+    figmaProxyCacheBytes -= oldestAsset.bytes;
+  }
+
+  figmaProxyCache.set(url, { payload, bytes, fromSession });
+  figmaProxyCacheBytes += bytes;
+  return true;
+}
+
+function loadProxySession() {
+  figmaProxySessionLoad ??= restoreProxySession();
+  return figmaProxySessionLoad;
+}
+
+async function restoreProxySession() {
+  if (!chrome.storage.session) return;
   try {
     const data = await chrome.storage.session.get({
       [FIGMA_CAPTURE_PROXY_SESSION_KEY]: {},
       [FIGMA_CAPTURE_PROXY_DIAG_KEY]: [],
     });
-    figmaProxySessionCache = data?.[FIGMA_CAPTURE_PROXY_SESSION_KEY] || {};
-    figmaProxyDiagnostics = Array.isArray(data?.[FIGMA_CAPTURE_PROXY_DIAG_KEY])
+    const assets = Object.entries(data[FIGMA_CAPTURE_PROXY_SESSION_KEY] || {});
+    for (const [url, payload] of assets) {
+      if (typeof payload?.base64 === "string" && typeof payload.contentType === "string") {
+        cacheProxyAsset(url, payload, true);
+      }
+    }
+    figmaProxyDiagnostics = Array.isArray(data[FIGMA_CAPTURE_PROXY_DIAG_KEY])
       ? data[FIGMA_CAPTURE_PROXY_DIAG_KEY]
       : [];
+    if (figmaProxyCache.size < assets.length) scheduleProxyCacheWrite();
   } catch {
-    figmaProxySessionCache = {};
-    figmaProxyDiagnostics = [];
+    // The proxy can still fetch images if session storage is unavailable.
   }
 }
 
-async function persistProxySession() {
-  if (!chrome?.storage?.session) return;
-  try {
-    await chrome.storage.session.set({
-      [FIGMA_CAPTURE_PROXY_SESSION_KEY]: figmaProxySessionCache,
-      [FIGMA_CAPTURE_PROXY_DIAG_KEY]: figmaProxyDiagnostics,
-    });
-  } catch {
-    // no-op
-  }
+function scheduleProxyCacheWrite() {
+  if (!chrome.storage.session) return;
+  figmaProxyCacheDirty = true;
+  if (figmaProxyCacheWritePending) return;
+  figmaProxyCacheWritePending = true;
+
+  setTimeout(async () => {
+    figmaProxyCacheDirty = false;
+    try {
+      const assets = Object.fromEntries(
+        Array.from(figmaProxyCache, ([url, { payload }]) => [url, payload])
+      );
+      await chrome.storage.session.set({ [FIGMA_CAPTURE_PROXY_SESSION_KEY]: assets });
+    } catch {
+      // A failed cache write must not interrupt capture.
+    } finally {
+      figmaProxyCacheWritePending = false;
+      if (figmaProxyCacheDirty) scheduleProxyCacheWrite();
+    }
+  }, FIGMA_CAPTURE_PROXY_CACHE_WRITE_DELAY_MS);
 }
 
 function enqueueProxyTask(task) {
@@ -210,17 +236,14 @@ function toBase64(arrayBuffer) {
 async function proxyFetchAsset(url) {
   await loadProxySession();
 
-  const fromMemory = figmaProxyMemCache.get(url);
-  if (fromMemory) {
-    pushDiag({ url, phase: "proxy-cache-memory", ok: true, status: 200 });
-    return { ok: true, status: 200, cacheHit: "memory", ...fromMemory };
-  }
-
-  const fromSession = figmaProxySessionCache[url];
-  if (fromSession) {
-    figmaProxyMemCache.set(url, fromSession);
-    pushDiag({ url, phase: "proxy-cache-session", ok: true, status: 200 });
-    return { ok: true, status: 200, cacheHit: "session", ...fromSession };
+  const cached = figmaProxyCache.get(url);
+  if (cached) {
+    const cacheHit = cached.fromSession ? "session" : "memory";
+    cached.fromSession = false;
+    figmaProxyCache.delete(url);
+    figmaProxyCache.set(url, cached);
+    pushDiag({ url, phase: `proxy-cache-${cacheHit}`, ok: true, status: 200 });
+    return { ok: true, status: 200, cacheHit, ...cached.payload };
   }
 
   if (figmaProxyInFlight.has(url)) {
@@ -255,9 +278,7 @@ async function proxyFetchAsset(url) {
       const contentType = response.headers.get("content-type") || "application/octet-stream";
       const base64 = toBase64(await response.arrayBuffer());
       const payload = { contentType, base64 };
-      figmaProxyMemCache.set(url, payload);
-      figmaProxySessionCache[url] = payload;
-      persistProxySession();
+      if (cacheProxyAsset(url, payload)) scheduleProxyCacheWrite();
       pushDiag({
         url,
         phase: "proxy-fetch",
@@ -288,33 +309,61 @@ async function proxyFetchAsset(url) {
 
 chrome.action.onClicked.addListener(async (tab) => {
   if (!tab?.id) return;
-  try {
-    await injectScriptFile(tab.id, TOOLBAR_FILE);
-  } catch (error) {
-    console.error("Toolbar inject failed:", error);
+  if (!tab.url?.startsWith("chrome://")) {
+    try {
+      await injectScriptFile(tab.id, TOOLBAR_FILE);
+      return;
+    } catch (error) {
+      if (!String(error).includes("Cannot access a chrome:// URL")) {
+        if (!isTransientCaptureError(error)) console.error("Toolbar inject failed:", error);
+        return;
+      }
+    }
   }
+
+  await Promise.all([
+    chrome.action.setBadgeText({ tabId: tab.id, text: "受限" }),
+    chrome.action.setTitle({
+      tabId: tab.id,
+      title: "请打开网页或本地 HTML 后再采集。Chrome 系统页无法采集。",
+    }),
+  ]).catch(() => {});
 });
 
-chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.type !== "FIGMA_CAPTURE_START") return;
   (async () => {
+    let stage = "tab";
+    let tab = sender.tab;
     try {
-      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-      const tab = tabs && tabs[0];
+      if (!tab) {
+        [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      }
       if (!tab?.id) {
         throw new Error("No active tab to capture");
       }
-      const result = await runCapture(tab.id);
+      stage = "inject";
+      const frameId = await findPrototypeFrameId(tab.id);
+      const frameIds = frameId == null ? undefined : [frameId];
+      await injectScriptFile(tab.id, CAPTURE_FILE, frameIds);
+      await sleep(300);
+
+      stage = "capture";
+      const [{ result }] = await injectScriptFile(tab.id, RUNNER_FILE, frameIds);
       if (!result || result.success === false) {
         throw new Error(result?.error || "Capture returned empty result");
       }
-      await saveResult(result);
+
       sendResponse({ ok: true });
     } catch (error) {
       if (!isTransientCaptureError(error)) {
         console.error("Capture failed:", error);
       }
-      sendResponse({ ok: false, error: String(error) });
+      sendResponse({
+        ok: false,
+        error: String(error),
+        message: captureErrorMessage(stage, error, tab?.url),
+      });
     }
   })();
   return true;

@@ -6,7 +6,7 @@
 
   if (!window.figma?.captureForDesign) {
     throw new Error(
-      "window.figma.captureForDesign is not available. capture.js may not have loaded."
+      "window.figma.captureForDesign is not available. capture-official.js may not have loaded."
     );
   }
 
