@@ -2,6 +2,7 @@ const WORLD = "ISOLATED";
 const CAPTURE_FILE = "capture-official.js";
 const RUNNER_FILE = "runner.js";
 const TOOLBAR_FILE = "inpage-toolbar.js";
+const activeCaptures = new Map();
 
 const FIGMA_CAPTURE_CONCURRENCY_KEY = "proxyFetchConcurrency";
 const FIGMA_CAPTURE_ALLOWED_CONCURRENCY = new Set([4, 6, 8, 10, 12, 16, 20]);
@@ -335,6 +336,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     let stage = "tab";
     let tab = sender.tab;
+    let capture;
     try {
       if (!tab) {
         [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -342,9 +344,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (!tab?.id) {
         throw new Error("No active tab to capture");
       }
+      if (activeCaptures.has(tab.id)) {
+        sendResponse({ ok: false, message: "请先关闭顶部的采集工具条，再开始新的采集。" });
+        return;
+      }
+      capture = { panelDocumentId: sender.documentId };
+      activeCaptures.set(tab.id, capture);
+
       stage = "inject";
       const frameId = await findPrototypeFrameId(tab.id);
       const frameIds = frameId == null ? undefined : [frameId];
+      capture.frameId = frameId ?? 0;
       await injectScriptFile(tab.id, CAPTURE_FILE, frameIds);
       await sleep(300);
 
@@ -364,8 +374,25 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         error: String(error),
         message: captureErrorMessage(stage, error, tab?.url),
       });
+    } finally {
+      if (capture) activeCaptures.delete(tab.id);
     }
   })();
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg?.type !== "FIGMA_CAPTURE_COPIED") return;
+  const tabId = sender.tab?.id;
+  const capture = activeCaptures.get(tabId);
+  if (!capture || capture.frameId !== sender.frameId) return;
+
+  const target = capture.panelDocumentId
+    ? { documentId: capture.panelDocumentId }
+    : { frameId: 0 };
+  chrome.tabs.sendMessage(tabId, msg, target)
+    .catch(() => {})
+    .finally(() => sendResponse());
   return true;
 });
 

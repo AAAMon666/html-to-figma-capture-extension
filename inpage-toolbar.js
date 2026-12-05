@@ -156,7 +156,7 @@
         text-align: center;
       }
 
-      .hint, .status {
+      .hint, .status, .selection-hint {
         margin: 0;
         color: #625d75;
         font-size: 12px;
@@ -176,7 +176,14 @@
 
       .status { overflow-wrap: anywhere; }
       .status[data-tone="error"] { color: #a52240; }
-      .status[data-tone="success"] { color: #13724d; }
+      .status[data-tone="success"] {
+        padding: 9px 10px;
+        border-radius: 8px;
+        background: #edf8f2;
+        color: #13724d;
+        font-weight: 650;
+      }
+      .selection-hint { margin-top: 7px; }
 
       .settings {
         border: 1px solid #e8e4ef;
@@ -255,6 +262,7 @@
         <div class="feedback">
           <p class="hint">复制成功后，在 Figma 按 <kbd>${pasteModifier}</kbd> + <kbd>V</kbd></p>
           <p class="status" id="figmaCaptureStatus" role="status"></p>
+          <p class="selection-hint" hidden>如果只需要网页的一部分，可以点击上方的「选择元素」。</p>
         </div>
 
         <details class="settings">
@@ -289,6 +297,7 @@
   const targetName = shadow.querySelector(".target-name");
   const hint = shadow.querySelector(".hint");
   const status = shadow.querySelector("#figmaCaptureStatus");
+  const selectionHint = shadow.querySelector(".selection-hint");
 
   function setStatus(text, tone) {
     hint.hidden = Boolean(text);
@@ -322,24 +331,38 @@
     captureLabel.textContent = "采集中…";
     setStatus("请保持此页面在前台，等待复制成功。", "busy");
 
+    function showCopied(scope) {
+      captureButton.hidden = true;
+      captureButton.setAttribute("aria-busy", "false");
+      setStatus(
+        scope === "element" ? "已复制所选元素，可到 Figma 粘贴" : "已复制整页，可到 Figma 粘贴",
+        "success",
+      );
+      selectionHint.hidden = false;
+    }
+
+    const onCopied = (message) => {
+      if (message?.type === "FIGMA_CAPTURE_COPIED") showCopied(message.scope);
+    };
+    chrome.runtime.onMessage.addListener(onCopied);
     try {
       const response = await chrome.runtime.sendMessage({ type: "FIGMA_CAPTURE_START" });
       if (response?.ok) {
-        captureButton.setAttribute("aria-busy", "false");
-        captureLabel.textContent = "采集完成";
-        setStatus("已复制，打开 Figma 即可粘贴。", "success");
-        setTimeout(() => toolbar.remove(), 600);
-        return;
+        if (status.dataset.tone !== "success") showCopied("page");
+      } else {
+        setStatus(response?.message || "采集失败。请刷新页面后重试。", "error");
       }
-      setStatus(response?.message || "采集失败。请刷新页面后重试。", "error");
     } catch (error) {
       console.error("Capture failed:", error);
       setStatus("无法连接采集扩展。请刷新页面后重新打开扩展。", "error");
+    } finally {
+      chrome.runtime.onMessage.removeListener(onCopied);
+      selectionHint.hidden = true;
+      captureButton.hidden = false;
+      captureButton.disabled = false;
+      captureButton.setAttribute("aria-busy", "false");
+      captureLabel.textContent = "重新采集整页";
     }
-
-    captureButton.disabled = false;
-    captureButton.setAttribute("aria-busy", "false");
-    captureLabel.textContent = "重新采集";
   });
 
   document.body.appendChild(toolbar);

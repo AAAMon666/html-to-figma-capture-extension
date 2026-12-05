@@ -29,7 +29,11 @@
     await waitForStageAssets(stage);
 
     await delay(250);
-    return await window.figma.captureForDesign({ selector: `#${CAPTURE_STAGE_ID}` });
+    return await window.figma.captureForDesign({
+      selector: `#${CAPTURE_STAGE_ID}`,
+      onCopied: (scope) => chrome.runtime.sendMessage({ type: "FIGMA_CAPTURE_COPIED", scope })
+        .catch(() => {}),
+    });
   } finally {
     while (cleanupTasks.length) {
       try {
