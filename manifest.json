@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "HTML 转 Figma 助手",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "HTML 转 Figma 助手：一键抓取网页和本地 HTML，并转换为可编辑设计稿。开发者：Leeshine。",
   "permissions": [
     "activeTab",
