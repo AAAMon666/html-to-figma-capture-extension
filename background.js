@@ -1,3 +1,5 @@
+import "./update-reminder.js";
+
 const WORLD = "ISOLATED";
 const CAPTURE_FILE = "capture-official.js";
 const RUNNER_FILE = "runner.js";

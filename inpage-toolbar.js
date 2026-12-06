@@ -13,7 +13,9 @@
     [CONCURRENCY_KEY]: DEFAULT_CONCURRENCY,
   });
 
-  document.getElementById(TOOLBAR_ID)?.remove();
+  const previousToolbar = document.getElementById(TOOLBAR_ID);
+  previousToolbar?.dispatchEvent(new Event("figma-capture-panel-close"));
+  previousToolbar?.remove();
   document.getElementById("__figma_capture_toolbar_style__")?.remove();
 
   const toolbar = document.createElement("figma-capture-panel");
@@ -202,6 +204,55 @@
 
       .settings summary:hover { background: #f2effa; }
 
+      .update-banner {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 3px 8px;
+        padding: 8px 14px 8px 18px;
+        border-bottom: 1px solid #e8e4ef;
+        background: #f4f1ff;
+        color: #453591;
+        font-size: 12px;
+      }
+
+      .update-title { flex: 1 0 auto; font-weight: 650; }
+      .update-link { color: #4a34bb; font-weight: 650; }
+      .update-dismiss {
+        width: 26px;
+        height: 26px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: inherit;
+        font-size: 18px;
+        line-height: 1;
+      }
+      .update-dismiss:hover { background: #e8e1ff; }
+      .update-settings { margin-top: 6px; }
+      .update-controls {
+        padding: 8px 11px 10px;
+        border-top: 1px solid #e8e4ef;
+        color: #453c61;
+        font-size: 12px;
+      }
+      .update-toggle { display: flex; align-items: center; gap: 7px; font-weight: 600; }
+      .update-toggle input { margin: 0; accent-color: #5540d1; }
+      .version-info { margin: 7px 0; }
+      .version-info div { display: flex; justify-content: space-between; gap: 8px; }
+      .version-info dd { margin: 0; }
+      .update-check {
+        padding: 4px 9px;
+        border: 1px solid #d9d3e5;
+        border-radius: 6px;
+        background: #fff;
+        color: #453c61;
+      }
+      .update-check:disabled { opacity: .6; cursor: default; }
+      .update-feedback, .update-guide { margin: 6px 0 0; }
+      .update-feedback:empty { display: none; }
+      .update-download { margin-top: 7px; }
+
       .concurrency-row {
         display: flex;
         align-items: center;
@@ -250,6 +301,12 @@
         <button class="close" type="button" title="关闭" aria-label="关闭采集面板">×</button>
       </header>
 
+      <div class="update-banner" hidden>
+        <span class="update-title" role="status"></span>
+        <a class="update-link" target="_blank" rel="noopener noreferrer">查看更新</a>
+        <button class="update-dismiss" type="button" aria-label="关闭此版本的更新提醒" title="关闭此版本的更新提醒">×</button>
+      </div>
+
       <div class="body">
         <p class="target">
           <span class="target-label">当前页面</span>
@@ -284,9 +341,29 @@
             </select>
           </label>
         </details>
+
+        <details class="settings update-settings">
+          <summary>版本与更新</summary>
+          <div class="update-controls">
+            <label class="update-toggle">
+              <input type="checkbox" checked>
+              更新提醒
+            </label>
+            <dl class="version-info">
+              <div><dt>当前版本</dt><dd class="current-version"></dd></div>
+              <div><dt>最新版本</dt><dd class="latest-version">未知</dd></div>
+            </dl>
+            <button class="update-check" type="button">手动检查更新</button>
+            <p class="update-feedback" role="status"></p>
+            <div class="update-download" hidden>
+              <a class="update-link" target="_blank" rel="noopener noreferrer">查看更新</a>
+              <p class="update-guide">下载新版 ZIP，解压覆盖原目录，再到扩展管理页点击「重新加载」。</p>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <p class="credit">开发者 Zhou_e</p>
+      <p class="credit">开发者 Leeshine</p>
     </section>
   `;
 
@@ -310,10 +387,15 @@
   targetName.title = pageTitle;
   concurrency.value = normalizeConcurrency(initial[CONCURRENCY_KEY]);
 
-  closeButton.addEventListener("click", () => toolbar.remove());
+  function removeToolbar() {
+    stopUpdateControls();
+    toolbar.remove();
+  }
+
+  closeButton.addEventListener("click", removeToolbar);
   shadow.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && !captureButton.disabled && event.target !== concurrency) {
-      toolbar.remove();
+      removeToolbar();
     }
   });
 
@@ -365,5 +447,82 @@
     }
   });
 
+  const stopUpdateControls = mountUpdateControls();
+  toolbar.addEventListener("figma-capture-panel-close", removeToolbar, { once: true });
   document.body.appendChild(toolbar);
+
+  function mountUpdateControls() {
+    const toggle = shadow.querySelector(".update-toggle input");
+    const latest = shadow.querySelector(".latest-version");
+    const checkButton = shadow.querySelector(".update-check");
+    const feedback = shadow.querySelector(".update-feedback");
+    const banner = shadow.querySelector(".update-banner");
+    const title = shadow.querySelector(".update-title");
+    const download = shadow.querySelector(".update-download");
+    const links = shadow.querySelectorAll(".update-link");
+
+    let state;
+    let checking = false;
+    let requestId = 0;
+    shadow.querySelector(".current-version").textContent = "v" + chrome.runtime.getManifest().version;
+
+    async function refresh(action = "state", values = {}) {
+      const id = ++requestId;
+      const next = await chrome.runtime.sendMessage({ type: "FIGMA_UPDATE", action, ...values })
+        .catch(() => null);
+      if (next && id === requestId) {
+        state = next;
+        toggle.checked = state.enabled;
+        latest.textContent = state.latestVersion ? "v" + state.latestVersion : "未知";
+        checkButton.disabled = checking || !state.enabled;
+        banner.hidden = !state.showReminder;
+        download.hidden = !state.enabled || !state.hasUpdate;
+        title.textContent = state.showReminder ? "有新版本 v" + state.latestVersion : "";
+        for (const link of links) {
+          if (state.downloadUrl) link.href = state.downloadUrl;
+          else link.removeAttribute("href");
+        }
+        if (!state.enabled) feedback.textContent = "";
+      }
+      return next;
+    }
+
+    function onStorageChange(changes, area) {
+      if (area !== "local") return;
+      if (changes.figmaUpdateCheck || changes.figmaUpdateReminderEnabled || changes.figmaUpdateDismissedVersion) {
+        void refresh();
+      }
+    }
+
+    toggle.addEventListener("change", async () => {
+      toggle.disabled = true;
+      const next = await refresh("toggle", { enabled: toggle.checked });
+      if (!next) toggle.checked = state?.enabled ?? true;
+      toggle.disabled = false;
+    });
+
+    banner.querySelector(".update-dismiss").addEventListener("click", () => {
+      void refresh("dismiss", { version: state.latestVersion });
+    });
+
+    checkButton.addEventListener("click", async () => {
+      checking = true;
+      checkButton.disabled = true;
+      feedback.textContent = "正在检查更新…";
+      const next = await refresh("check");
+      checking = false;
+      checkButton.disabled = state?.enabled === false;
+      if (state?.enabled === false) return;
+      if (!next?.latestVersion) feedback.textContent = "暂时无法检查更新，请稍后重试。";
+      else if (next.hasUpdate) feedback.textContent = "发现新版本 v" + next.latestVersion;
+      else feedback.textContent = "暂未发现新版本。";
+    });
+
+    chrome.storage.onChanged.addListener(onStorageChange);
+    void refresh("open");
+    return () => {
+      requestId++;
+      chrome.storage.onChanged.removeListener(onStorageChange);
+    };
+  }
 })();
