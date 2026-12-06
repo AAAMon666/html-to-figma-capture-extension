@@ -217,7 +217,15 @@
       }
 
       .update-title { flex: 1 0 auto; font-weight: 650; }
-      .update-link { color: #4a34bb; font-weight: 650; }
+      .update-copy {
+        padding: 3px 6px;
+        border: 0;
+        border-radius: 5px;
+        background: transparent;
+        color: #4a34bb;
+        font-weight: 650;
+      }
+      .update-copy:hover { background: #e8e1ff; }
       .update-dismiss {
         width: 26px;
         height: 26px;
@@ -252,6 +260,16 @@
       .update-feedback, .update-guide { margin: 6px 0 0; }
       .update-feedback:empty { display: none; }
       .update-download { margin-top: 7px; }
+      .update-address {
+        width: 100%;
+        margin-top: 4px;
+        padding: 5px 7px;
+        border: 1px solid #d9d3e5;
+        border-radius: 6px;
+        background: #fff;
+        color: #453c61;
+        font: inherit;
+      }
 
       .concurrency-row {
         display: flex;
@@ -303,7 +321,7 @@
 
       <div class="update-banner" hidden>
         <span class="update-title" role="status"></span>
-        <a class="update-link" target="_blank" rel="noopener noreferrer">查看更新</a>
+        <button class="update-copy" type="button">复制下载链接</button>
         <button class="update-dismiss" type="button" aria-label="关闭此版本的更新提醒" title="关闭此版本的更新提醒">×</button>
       </div>
 
@@ -356,8 +374,9 @@
             <button class="update-check" type="button">手动检查更新</button>
             <p class="update-feedback" role="status"></p>
             <div class="update-download" hidden>
-              <a class="update-link" target="_blank" rel="noopener noreferrer">查看更新</a>
-              <p class="update-guide">下载新版 ZIP，解压覆盖原目录，再到扩展管理页点击「重新加载」。</p>
+              <button class="update-copy" type="button">复制下载链接</button>
+              <input class="update-address" type="text" aria-label="下载链接" readonly>
+              <p class="update-guide">将链接粘贴到浏览器打开。下载新版 ZIP 后解压覆盖原目录，再到扩展管理页点击「重新加载」。</p>
             </div>
           </div>
         </details>
@@ -459,7 +478,8 @@
     const banner = shadow.querySelector(".update-banner");
     const title = shadow.querySelector(".update-title");
     const download = shadow.querySelector(".update-download");
-    const links = shadow.querySelectorAll(".update-link");
+    const address = shadow.querySelector(".update-address");
+    const copyButtons = shadow.querySelectorAll(".update-copy");
 
     let state;
     let checking = false;
@@ -478,10 +498,7 @@
         banner.hidden = !state.showReminder;
         download.hidden = !state.enabled || !state.hasUpdate;
         title.textContent = state.showReminder ? "有新版本 v" + state.latestVersion : "";
-        for (const link of links) {
-          if (state.downloadUrl) link.href = state.downloadUrl;
-          else link.removeAttribute("href");
-        }
+        address.value = state.downloadUrl || "";
         if (!state.enabled) feedback.textContent = "";
       }
       return next;
@@ -504,6 +521,49 @@
     banner.querySelector(".update-dismiss").addEventListener("click", () => {
       void refresh("dismiss", { version: state.latestVersion });
     });
+
+    async function copyDownloadLink(event) {
+      if (!event.isTrusted) return;
+      const button = event.currentTarget;
+      const url = state?.downloadUrl;
+      if (!url) return;
+
+      let copied = false;
+      if (navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(url);
+          copied = true;
+        } catch {
+          // Use the copy event when the Clipboard API is unavailable.
+        }
+      }
+      if (!copied) {
+        const onCopy = (copyEvent) => {
+          copyEvent.clipboardData.setData("text/plain", url);
+          copyEvent.preventDefault();
+          copyEvent.stopImmediatePropagation();
+          copied = true;
+        };
+        window.addEventListener("copy", onCopy, { capture: true, once: true });
+        try {
+          copied = document.execCommand("copy") && copied;
+        } catch {
+          copied = false;
+        } finally {
+          window.removeEventListener("copy", onCopy, true);
+        }
+      }
+      if (copied) {
+        button.textContent = "已复制链接";
+        setTimeout(() => { button.textContent = "复制下载链接"; }, 1800);
+      } else {
+        shadow.querySelector(".update-settings").open = true;
+        address.focus();
+        address.select();
+        feedback.textContent = "请按 " + pasteModifier + " + C 复制下载链接。";
+      }
+    }
+    for (const button of copyButtons) button.addEventListener("click", copyDownloadLink);
 
     checkButton.addEventListener("click", async () => {
       checking = true;
